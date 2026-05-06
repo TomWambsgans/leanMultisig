@@ -4,6 +4,9 @@ from hashing import *
 
 N_TABLES = N_TABLES_PLACEHOLDER
 
+LOGUP_GKR_N_VARS_TO_SEND_COEFFS = LOGUP_GKR_N_VARS_TO_SEND_COEFFS_PLACEHOLDER
+LOGUP_GKR_N_COEFFS_SENT = 2**LOGUP_GKR_N_VARS_TO_SEND_COEFFS
+
 MIN_LOG_N_ROWS_PER_TABLE = MIN_LOG_N_ROWS_PER_TABLE_PLACEHOLDER
 MAX_LOG_N_ROWS_PER_TABLE = MAX_LOG_N_ROWS_PER_TABLE_PLACEHOLDER
 MIN_LOG_MEMORY_SIZE = MIN_LOG_MEMORY_SIZE_PLACEHOLDER
@@ -22,6 +25,7 @@ LOOKUPS_VALUES = LOOKUPS_VALUES_PLACEHOLDER  # [[[_; ?]; ?]; N_TABLES]
 NUM_COLS_AIR = NUM_COLS_AIR_PLACEHOLDER
 
 AIR_DEGREES = AIR_DEGREES_PLACEHOLDER  # [_; N_TABLES]
+MAX_AIR_FULL_DEGREE = MAX_AIR_FULL_DEGREE_PLACEHOLDER
 N_AIR_COLUMNS = N_AIR_COLUMNS_PLACEHOLDER  # [_; N_TABLES]
 AIR_DOWN_COLUMNS = AIR_DOWN_COLUMNS_PLACEHOLDER  # [[_; ?]; N_TABLES]
 
@@ -93,7 +97,7 @@ def recursion(inner_public_memory, bytecode_hash_domsep):
 
     fs, logup_alphas = fs_sample_many_ef(fs, log2_ceil(MAX_BUS_WIDTH))
 
-    logup_alphas_eq_poly = poly_eq_extension(logup_alphas, log2_ceil(MAX_BUS_WIDTH))
+    logup_alphas_eq_poly = compute_eq_mle_extension(logup_alphas, log2_ceil(MAX_BUS_WIDTH))
 
     # GENERIC LOGUP
 
@@ -164,9 +168,9 @@ def recursion(inner_public_memory, bytecode_hash_domsep):
         retrieved_denominators_value,
         mul_extension_ret(
             bytecode_padded_multilinear_location_prefix,
-            mle_of_zeros_then_ones(
+            mle_of_zeros_then_ones_pow2(
                 point_gkr + (n_vars_logup_gkr - log_bytecode_padded) * DIM,
-                2**LOG_GUEST_BYTECODE_LEN,
+                LOG_GUEST_BYTECODE_LEN,
                 log_bytecode_padded,
             ),
         ),
@@ -277,12 +281,16 @@ def continue_recursion_ordered(
     for i in unroll(0, N_TABLES):
         pcs_points.push(DynArray([]))
     pcs_values = DynArray([])  # [[[[] or [_]; num cols]; N]; N_TABLES]
+    pcs_values_down = DynArray([])  # same structure, for next_mle-weighted column evals
     for i in unroll(0, N_TABLES):
         pcs_values.push(DynArray([]))
         pcs_values[i].push(DynArray([]))
+        pcs_values_down.push(DynArray([]))
+        pcs_values_down[i].push(DynArray([]))
         total_num_cols = NUM_COLS_AIR[i]
         for _ in unroll(0, total_num_cols):
             pcs_values[i][0].push(DynArray([]))
+            pcs_values_down[i][0].push(DynArray([]))
 
     for sorted_pos in unroll(0, N_TABLES):
         table_index: Imu
@@ -371,12 +379,40 @@ def continue_recursion_ordered(
 
     # END OF GENERIC LOGUP
 
-    # VERIFY BUS AND AIR
+    # VERIFY BUS AND AIR — back-loaded batched sumcheck (see https://hackmd.io/s/HyxaupAAA)
 
     fs, bus_beta = fs_sample_ef(fs)
     fs, air_alpha = fs_sample_ef(fs)
     air_alpha_powers = powers_const(air_alpha, MAX_NUM_AIR_CONSTRAINTS + 1)
+    fs, eta = fs_sample_ef(fs)
+    eta_powers = powers_const(eta, N_TABLES)
 
+    initial_sum: Mut = ZERO_VEC_PTR
+    for sorted_pos in unroll(0, N_TABLES):
+        table_index: Imu
+        if sorted_pos == 0:
+            table_index = EXECUTION_TABLE_INDEX
+        if sorted_pos == 1:
+            table_index = second_table
+        if sorted_pos == 2:
+            table_index = third_table
+        bus_numerator_value = bus_numerators_values[sorted_pos]
+        bus_denominator_value = bus_denominators_values[sorted_pos]
+
+        bus_final_value: Mut = bus_numerator_value
+        if table_index != EXECUTION_TABLE_INDEX:
+            bus_final_value = opposite_extension_ret(bus_final_value)
+        bus_final_value = add_extension_ret(
+            bus_final_value,
+            mul_extension_ret(bus_beta, sub_extension_ret(bus_denominator_value, logup_c)),
+        )
+        initial_sum = add_extension_ret(initial_sum, mul_extension_ret(eta_powers + sorted_pos * DIM, bus_final_value))
+
+    n_max = log_n_cycles # extension table is always the biggest
+    # Batched AIR sumcheck:
+    fs, all_challenges, batched_air_final_value = sumcheck_verify_reversed(fs, n_max, initial_sum, MAX_AIR_FULL_DEGREE)
+
+    check_sum: Mut = ZERO_VEC_PTR
     for sorted_pos in unroll(0, N_TABLES):
         table_index: Imu
         if sorted_pos == 0:
@@ -386,71 +422,46 @@ def continue_recursion_ordered(
         if sorted_pos == 2:
             table_index = third_table
         log_n_rows = table_log_heights[table_index]
-        bus_numerator_value = bus_numerators_values[sorted_pos]
-        bus_denominator_value = bus_denominators_values[sorted_pos]
         total_num_cols = NUM_COLS_AIR[table_index]
-
-        bus_final_value: Mut = bus_numerator_value
-        if table_index != EXECUTION_TABLE_INDEX:
-            bus_final_value = opposite_extension_ret(bus_final_value)
-        bus_final_value = add_extension_ret(
-            bus_final_value,
-            mul_extension_ret(bus_beta, sub_extension_ret(bus_denominator_value, logup_c)),
-        )
-
-        zerocheck_challenges = pcs_points[table_index][0]
-
-        fs, outer_point, outer_eval = sumcheck_verify(fs, log_n_rows, bus_final_value, AIR_DEGREES[table_index] + 1)
-
         n_up_columns = N_AIR_COLUMNS[table_index]
         n_down_columns = len(AIR_DOWN_COLUMNS[table_index])
+
         fs, inner_evals = fs_receive_ef_inlined(fs, n_up_columns + n_down_columns)
 
         air_constraints_eval = evaluate_air_constraints(table_index, inner_evals, air_alpha_powers, bus_beta, logup_alphas_eq_poly)
-        expected_outer_eval = mul_extension_ret(
-            air_constraints_eval,
-            eq_mle_extension(zerocheck_challenges, outer_point, log_n_rows),
+
+        bus_point = pcs_points[table_index][0]
+        eq_val = poly_eq_extension_dynamic_ret(bus_point, all_challenges, log_n_rows)
+
+        k_t = product_first_n(all_challenges + log_n_rows * DIM, n_max - log_n_rows)
+
+        contribution = mul_extension_ret(
+            mul_extension_ret(eta_powers + sorted_pos * DIM, k_t),
+            mul_extension_ret(eq_val, air_constraints_eval),
         )
-        copy_5(expected_outer_eval, outer_eval)
+        check_sum = add_extension_ret(check_sum, contribution)
 
-        if len(AIR_DOWN_COLUMNS[table_index]) != 0:
-            fs, batching_scalar = fs_sample_ef(fs)
-            batching_scalar_powers = powers_const(batching_scalar, n_down_columns)
-            evals_down = inner_evals + n_up_columns * DIM
-            inner_sum: Mut = dot_product_ee_ret(evals_down, batching_scalar_powers, n_down_columns)
-
-            fs, inner_point, inner_value = sumcheck_verify(fs, log_n_rows, inner_sum, 2)
-
-            matrix_down_sc_eval = next_mle(outer_point, inner_point, log_n_rows)
-
-            fs, evals_f_on_down_columns = fs_receive_ef_inlined(fs, n_down_columns)
-            batched_col_down_sc_eval: Mut = dot_product_ee_ret(evals_f_on_down_columns, batching_scalar_powers, n_down_columns)
-
-            copy_5(
-                inner_value,
-                mul_extension_ret(batched_col_down_sc_eval, matrix_down_sc_eval),
-            )
-
-            pcs_points[table_index].push(inner_point)
-            pcs_values[table_index].push(DynArray([]))
-            last_index = len(pcs_values[table_index]) - 1
-            for _ in unroll(0, total_num_cols):
-                pcs_values[table_index][last_index].push(DynArray([]))
-            for i in unroll(0, n_down_columns):
-                pcs_values[table_index][last_index][AIR_DOWN_COLUMNS[table_index][i]].push(evals_f_on_down_columns + i * DIM)
-
-        pcs_points[table_index].push(outer_point)
+        pcs_points[table_index].push(all_challenges)
         pcs_values[table_index].push(DynArray([]))
-        last_index_2 = len(pcs_values[table_index]) - 1
+        pcs_values_down[table_index].push(DynArray([]))
+        last_index = len(pcs_values[table_index]) - 1
         for _ in unroll(0, total_num_cols):
-            pcs_values[table_index][last_index_2].push(DynArray([]))
+            pcs_values[table_index][last_index].push(DynArray([]))
+            pcs_values_down[table_index][last_index].push(DynArray([]))
         for i in unroll(0, n_up_columns):
-            pcs_values[table_index][last_index_2][i].push(inner_evals + i * DIM)
+            pcs_values[table_index][last_index][i].push(inner_evals + i * DIM)
+        if len(AIR_DOWN_COLUMNS[table_index]) != 0:
+            evals_down = inner_evals + n_up_columns * DIM
+            for i in unroll(0, n_down_columns):
+                pcs_values_down[table_index][last_index][AIR_DOWN_COLUMNS[table_index][i]].push(evals_down + i * DIM)
+
+    # verify that the AIR-batched sumcheck is valid
+    copy_5(check_sum, batched_air_final_value)
 
     fs, public_memory_random_point = fs_sample_many_ef(fs, INNER_PUBLIC_MEMORY_LOG_SIZE)
-    poly_eq_public_mem = poly_eq_extension(public_memory_random_point, INNER_PUBLIC_MEMORY_LOG_SIZE)
+    poly_eq_public_mem = compute_eq_mle_extension(public_memory_random_point, INNER_PUBLIC_MEMORY_LOG_SIZE)
     public_memory_eval = Array(DIM)
-    dot_product_be_const(inner_public_memory, poly_eq_public_mem, public_memory_eval, 2**INNER_PUBLIC_MEMORY_LOG_SIZE)
+    dot_product_be(inner_public_memory, poly_eq_public_mem, public_memory_eval, 2**INNER_PUBLIC_MEMORY_LOG_SIZE)
 
     # WHIR BASE
     combination_randomness_gen: Mut
@@ -484,6 +495,15 @@ def continue_recursion_ordered(
             table_index = third_table
         debug_assert(len(pcs_points[table_index]) == len(pcs_values[table_index]))
         for i in unroll(0, len(pcs_values[table_index])):
+            # next_mle-weighted (down) values come first
+            for j in unroll(0, len(pcs_values_down[table_index][i])):
+                if len(pcs_values_down[table_index][i][j]) == 1:
+                    whir_sum = add_extension_ret(
+                        mul_extension_ret(pcs_values_down[table_index][i][j][0], curr_randomness),
+                        whir_sum,
+                    )
+                    curr_randomness += DIM
+            # eq-weighted (up) values
             for j in unroll(0, len(pcs_values[table_index][i])):
                 debug_assert(len(pcs_values[table_index][i][j]) < 2)
                 if len(pcs_values[table_index][i][j]) == 1:
@@ -509,7 +529,7 @@ def continue_recursion_ordered(
 
     curr_randomness = combination_randomness_powers + num_ood_at_commitment * DIM
 
-    eq_memory_and_acc_point = eq_mle_extension(
+    eq_memory_and_acc_point = poly_eq_extension_dynamic_ret(
         folding_randomness_global + (stacked_n_vars - log_memory) * DIM,
         memory_and_acc_point,
         log_memory,
@@ -528,9 +548,11 @@ def continue_recursion_ordered(
     )
     curr_randomness += DIM
 
-    eq_pub_mem = eq_mle_extension(
+    eq_pub_mem = Array(DIM)
+    poly_eq_ee(
         folding_randomness_global + (stacked_n_vars - INNER_PUBLIC_MEMORY_LOG_SIZE) * DIM,
         public_memory_random_point,
+        eq_pub_mem,
         INNER_PUBLIC_MEMORY_LOG_SIZE,
     )
     prefix_pub_mem = multilinear_location_prefix(0, stacked_n_vars - INNER_PUBLIC_MEMORY_LOG_SIZE, folding_randomness_global)
@@ -542,9 +564,11 @@ def continue_recursion_ordered(
 
     offset = two_exp(log_memory) * 2  # memory and acc_memory
 
-    eq_bytecode_acc = eq_mle_extension(
+    eq_bytecode_acc = Array(DIM)
+    poly_eq_ee(
         folding_randomness_global + (stacked_n_vars - LOG_GUEST_BYTECODE_LEN) * DIM,
         bytecode_and_acc_point,
+        eq_bytecode_acc,
         LOG_GUEST_BYTECODE_LEN,
     )
     prefix_bytecode_acc = multilinear_location_prefix(
@@ -588,11 +612,27 @@ def continue_recursion_ordered(
         total_num_cols = NUM_COLS_AIR[table_index]
         for i in unroll(0, len(pcs_points[table_index])):
             point = pcs_points[table_index][i]
-            eq_factor = eq_mle_extension(
-                point,
-                folding_randomness_global + (stacked_n_vars - log_n_rows) * DIM,
-                log_n_rows,
-            )
+            inner_folding = folding_randomness_global + (stacked_n_vars - log_n_rows) * DIM
+            n_down_columns = len(AIR_DOWN_COLUMNS[table_index])
+            # TODO: cache prefixes for down columns to avoid recomputing them in the eq pass below
+            
+            # next_mle (down) values
+            if n_down_columns != 0:
+                next_factor = next_mle(point, inner_folding, log_n_rows)
+                for j in unroll(0, total_num_cols):
+                    if len(pcs_values_down[table_index][i][j]) == 1:
+                        prefix = multilinear_location_prefix(
+                            offset / n_rows + j,
+                            stacked_n_vars - log_n_rows,
+                            folding_randomness_global,
+                        )
+                        s = add_extension_ret(
+                            s,
+                            mul_extension_ret(mul_extension_ret(curr_randomness, prefix), next_factor),
+                        )
+                        curr_randomness += DIM
+            # eq (up) values
+            eq_factor = poly_eq_extension_dynamic_ret(point, inner_folding, log_n_rows)
             for j in unroll(0, total_num_cols):
                 if len(pcs_values[table_index][i][j]) == 1:
                     prefix = multilinear_location_prefix(
@@ -613,7 +653,7 @@ def continue_recursion_ordered(
 
 def multilinear_location_prefix(offset, n_vars, point):
     bits = checked_decompose_bits_small_value(offset, n_vars)
-    res = eq_mle_base_extension(bits, point, n_vars)
+    res = poly_eq_base_extension(bits, point, n_vars)
     return res
 
 
@@ -626,6 +666,7 @@ def fingerprint_2(table_index, data_1, data_2, logup_alphas_eq_poly):
     return res
 
 
+@inline
 def fingerprint_bytecode(instr_evals, eval_on_pc, logup_alphas_eq_poly):
     res: Mut = dot_product_ee_ret(instr_evals, logup_alphas_eq_poly, N_INSTRUCTION_COLUMNS)
     res = add_extension_ret(res, mul_extension_ret(eval_on_pc, logup_alphas_eq_poly + N_INSTRUCTION_COLUMNS * DIM))
@@ -637,27 +678,33 @@ def fingerprint_bytecode(instr_evals, eval_on_pc, logup_alphas_eq_poly):
 
 
 def verify_gkr_quotient(fs: Mut, n_vars):
-    fs, nums = fs_receive_ef_inlined(fs, 2)
-    fs, denoms = fs_receive_ef_inlined(fs, 2)
+    fs, nums = fs_receive_ef_inlined(fs, LOGUP_GKR_N_COEFFS_SENT)
+    fs, denoms = fs_receive_ef_inlined(fs, LOGUP_GKR_N_COEFFS_SENT)
 
-    q1 = div_extension_ret(nums, denoms)
-    q2 = div_extension_ret(nums + DIM, denoms + DIM)
-    quotient = add_extension_ret(q1, q2)
+    initial_quotients = Array(LOGUP_GKR_N_COEFFS_SENT * DIM)
+    for k in unroll(0, LOGUP_GKR_N_COEFFS_SENT):
+        div_extension(nums + k * DIM, denoms + k * DIM, initial_quotients + k * DIM)
+    debug_assert(NUM_REPEATED_ONES <= LOGUP_GKR_N_COEFFS_SENT)
+    debug_assert(LOGUP_GKR_N_COEFFS_SENT % NUM_REPEATED_ONES == 0)
+    quotient: Mut = ZERO_VEC_PTR
+    for k in unroll(0, LOGUP_GKR_N_COEFFS_SENT / NUM_REPEATED_ONES):
+        quotient = add_extension_ret(quotient, sum_continuous_ef(initial_quotients + k * NUM_REPEATED_ONES * DIM, NUM_REPEATED_ONES))
 
     points = Array(n_vars)
     claims_num = Array(n_vars)
     claims_den = Array(n_vars)
 
-    fs, points[0] = fs_sample_ef(fs)
+    fs, initial_point = fs_sample_many_ef(fs, LOGUP_GKR_N_VARS_TO_SEND_COEFFS)
+    points[LOGUP_GKR_N_VARS_TO_SEND_COEFFS - 1] = initial_point
 
-    point_poly_eq = poly_eq_extension(points[0], 1)
+    point_poly_eq = compute_eq_mle_extension(initial_point, LOGUP_GKR_N_VARS_TO_SEND_COEFFS)
 
-    first_claim_num = dot_product_ee_ret(nums, point_poly_eq, 2)
-    first_claim_den = dot_product_ee_ret(denoms, point_poly_eq, 2)
-    claims_num[0] = first_claim_num
-    claims_den[0] = first_claim_den
+    first_claim_num = dot_product_ee_ret(nums, point_poly_eq, LOGUP_GKR_N_COEFFS_SENT)
+    first_claim_den = dot_product_ee_ret(denoms, point_poly_eq, LOGUP_GKR_N_COEFFS_SENT)
+    claims_num[LOGUP_GKR_N_VARS_TO_SEND_COEFFS - 1] = first_claim_num
+    claims_den[LOGUP_GKR_N_VARS_TO_SEND_COEFFS - 1] = first_claim_den
 
-    for i in range(1, n_vars):
+    for i in range(LOGUP_GKR_N_VARS_TO_SEND_COEFFS, n_vars):
         fs, points[i], claims_num[i], claims_den[i] = verify_gkr_quotient_step(fs, i, points[i - 1], claims_num[i - 1], claims_den[i - 1])
 
     return (
@@ -674,7 +721,7 @@ def verify_gkr_quotient_step(fs: Mut, n_vars, point, claim_num, claim_den):
     alpha_mul_claim_den = mul_extension_ret(alpha, claim_den)
     num_plus_alpha_mul_claim_den = add_extension_ret(claim_num, alpha_mul_claim_den)
     postponed_point = Array((n_vars + 1) * DIM)
-    fs, postponed_value = sumcheck_verify_helper(fs, n_vars, num_plus_alpha_mul_claim_den, 3, postponed_point + DIM)
+    fs, postponed_value = sumcheck_verify_reversed_helper(fs, n_vars, num_plus_alpha_mul_claim_den, 3, postponed_point)
     fs, inner_evals = fs_receive_ef_inlined(fs, 4)
     a_num = inner_evals
     b_num = inner_evals + DIM
@@ -683,16 +730,16 @@ def verify_gkr_quotient_step(fs: Mut, n_vars, point, claim_num, claim_den):
     sum_num, sum_den = sum_2_ef_fractions(a_num, a_den, b_num, b_den)
     sum_den_mul_alpha = mul_extension_ret(sum_den, alpha)
     sum_num_plus_sum_den_mul_alpha = add_extension_ret(sum_num, sum_den_mul_alpha)
-    eq_factor = eq_mle_extension(point, postponed_point + DIM, n_vars)
+    eq_factor = poly_eq_extension_dynamic_ret(point, postponed_point, n_vars)
     mul_extension(sum_num_plus_sum_den_mul_alpha, eq_factor, postponed_value)
 
     fs, beta = fs_sample_ef(fs)
 
-    point_poly_eq = poly_eq_extension(beta, 1)
+    point_poly_eq = compute_eq_mle_extension(beta, 1)
     new_claim_num = dot_product_ee_ret(inner_evals, point_poly_eq, 2)
     new_claim_den = dot_product_ee_ret(inner_evals + 2 * DIM, point_poly_eq, 2)
 
-    copy_5(beta, postponed_point)
+    copy_5(beta, postponed_point + n_vars * DIM)
 
     return fs, postponed_point, new_claim_num, new_claim_den
 

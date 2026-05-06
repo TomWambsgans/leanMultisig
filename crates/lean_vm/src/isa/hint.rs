@@ -1,3 +1,4 @@
+use crate::MIN_LOG_MEMORY_SIZE;
 use crate::core::{F, Label, SourceLocation};
 use crate::diagnostics::RunnerError;
 use crate::execution::ExecutionHistory;
@@ -8,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
-use utils::{ToUsize, to_big_endian_in_field, to_little_endian_in_field};
+use utils::ToUsize;
 
 /// VM hints provide execution guidance and debugging information, but does not appear
 /// in the verified bytecode.
@@ -45,7 +46,11 @@ pub enum Hint {
         label: Label,
     },
     /// Assert a boolean expression for debugging purposes
-    DebugAssert(BooleanExpr<MemOrConstant>, SourceLocation),
+    DebugAssert {
+        expr: BooleanExpr<MemOrConstant>,
+        location: SourceLocation,
+        preceds_runtime_inequality: bool, // for each "real" range check 'assert a < b', we happend before a less-than hint that will check 1) that the inequality is true 2) that b is <= 2^MIN_LOG_MEMORY_SIZE = 2^16 (otherwise the range check is not not sound, cf. section 2.6.3 "Range checks" of minimal_zkVM.pdf)
+    },
     Custom(CustomHint, Vec<MemOrFpOrConstant>),
     /// Deref hint for range checks - records a constraint to be resolved at end of execution
     /// Constraint: memory[fp + offset_target] = memory[memory[fp + offset_src]]
@@ -103,15 +108,20 @@ pub enum CustomHint {
     /// The decomposition is unique, and always exists (except for x = -1)
     DecomposeBitsFors,
     DecomposeBitsXMSS,
+    /// Like `DecomposeBitsXMSS`, but additionally writes the high-7-bits residual
+    /// `b = value >> 24` of each decomposed field element to a separate buffer.
+    /// Used by the SPHINCS+ WOTS+ verifier.
+    DecomposeBitsXMSSResidual,
     DecomposeBitsMerkleWhir,
     DecomposeBits,
     LessThan,
     Log2Ceil,
 }
 
-pub const CUSTOM_HINTS: [CustomHint; 6] = [
+pub const CUSTOM_HINTS: [CustomHint; 7] = [
     CustomHint::DecomposeBitsFors,
     CustomHint::DecomposeBitsXMSS,
+    CustomHint::DecomposeBitsXMSSResidual,
     CustomHint::DecomposeBitsMerkleWhir,
     CustomHint::DecomposeBits,
     CustomHint::LessThan,
@@ -123,6 +133,7 @@ impl CustomHint {
         match self {
             Self::DecomposeBitsFors => "hint_decompose_bits_fors",
             Self::DecomposeBitsXMSS => "hint_decompose_bits_xmss",
+            Self::DecomposeBitsXMSSResidual => "hint_decompose_bits_xmss_residual",
             Self::DecomposeBitsMerkleWhir => "hint_decompose_bits_merkle_whir",
             Self::DecomposeBits => "hint_decompose_bits",
             Self::LessThan => "hint_less_than",
@@ -133,8 +144,9 @@ impl CustomHint {
     pub fn n_args(&self) -> usize {
         match self {
             Self::DecomposeBitsFors => 4,
-            Self::DecomposeBitsXMSS => 5,
-            Self::DecomposeBitsMerkleWhir => 4,
+            Self::DecomposeBitsXMSS => 4,
+            Self::DecomposeBitsXMSSResidual => 5,
+            Self::DecomposeBitsMerkleWhir => 3,
             Self::DecomposeBits => 4,
             Self::LessThan => 3,
             Self::Log2Ceil => 2,
@@ -165,6 +177,23 @@ impl CustomHint {
             },
             Self::DecomposeBitsXMSS => {
                 let decomposed_ptr = args[0].read_value(ctx.memory, ctx.fp)?.to_usize();
+                let to_decompose_ptr = args[1].read_value(ctx.memory, ctx.fp)?.to_usize();
+                let num_to_decompose = args[2].read_value(ctx.memory, ctx.fp)?.to_usize();
+                let chunk_size = args[3].read_value(ctx.memory, ctx.fp)?.to_usize();
+                assert!(24_usize.is_multiple_of(chunk_size));
+                let mut memory_index_decomposed = decomposed_ptr;
+                #[allow(clippy::explicit_counter_loop)]
+                for i in 0..num_to_decompose {
+                    let value = ctx.memory.get(to_decompose_ptr + i)?.to_usize();
+                    for i in 0..24 / chunk_size {
+                        let value = F::from_usize((value >> (chunk_size * i)) & ((1 << chunk_size) - 1));
+                        ctx.memory.set(memory_index_decomposed, value)?;
+                        memory_index_decomposed += 1;
+                    }
+                }
+            }
+            Self::DecomposeBitsXMSSResidual => {
+                let decomposed_ptr = args[0].read_value(ctx.memory, ctx.fp)?.to_usize();
                 let remaining_ptr = args[1].read_value(ctx.memory, ctx.fp)?.to_usize();
                 let to_decompose_ptr = args[2].read_value(ctx.memory, ctx.fp)?.to_usize();
                 let num_to_decompose = args[3].read_value(ctx.memory, ctx.fp)?.to_usize();
@@ -186,8 +215,8 @@ impl CustomHint {
             }
             Self::DecomposeBitsMerkleWhir => {
                 let decomposed_ptr = args[0].read_value(ctx.memory, ctx.fp)?.to_usize();
-                let value = args[2].read_value(ctx.memory, ctx.fp)?.to_usize();
-                let chunk_size = args[3].read_value(ctx.memory, ctx.fp)?.to_usize();
+                let value = args[1].read_value(ctx.memory, ctx.fp)?.to_usize();
+                let chunk_size = args[2].read_value(ctx.memory, ctx.fp)?.to_usize();
                 assert!(24_usize.is_multiple_of(chunk_size));
                 let mut memory_index_decomposed = decomposed_ptr;
                 #[allow(clippy::explicit_counter_loop)]
@@ -196,8 +225,6 @@ impl CustomHint {
                     ctx.memory.set(memory_index_decomposed, value)?;
                     memory_index_decomposed += 1;
                 }
-                ctx.memory
-                    .set(args[1].memory_address(ctx.fp)?, F::from_usize(value >> 24))?;
             }
             Self::DecomposeBits => {
                 let to_decompose = args[0].read_value(ctx.memory, ctx.fp)?.to_usize();
@@ -351,10 +378,23 @@ impl Hint {
                 }
             }
             Self::Label { .. } => {}
-            Self::DebugAssert(bool_expr, location) => {
-                let left = bool_expr.left.read_value(ctx.memory, ctx.fp)?;
-                let right = bool_expr.right.read_value(ctx.memory, ctx.fp)?;
-                let condition_holds = match bool_expr.kind {
+            Self::DebugAssert {
+                expr,
+                location,
+                preceds_runtime_inequality,
+            } => {
+                let left = expr.left.read_value(ctx.memory, ctx.fp)?;
+                let right = expr.right.read_value(ctx.memory, ctx.fp)?;
+                if *preceds_runtime_inequality {
+                    assert!(matches!(expr.kind, Boolean::LessOrEqual));
+                    if right.to_usize() >= 1 << MIN_LOG_MEMORY_SIZE {
+                        return Err(RunnerError::RangeCheckWithTooBigRange {
+                            location: *location,
+                            range: right.to_usize(),
+                        });
+                    }
+                }
+                let condition_holds = match expr.kind {
                     Boolean::Equal => left == right,
                     Boolean::Different => left != right,
                     Boolean::LessThan => left < right,
@@ -362,7 +402,7 @@ impl Hint {
                 };
                 if !condition_holds {
                     return Err(RunnerError::DebugAssertFailed(
-                        format!("{} {} {}", left, bool_expr.kind, right),
+                        format!("{} {} {}", left, expr.kind, right),
                         *location,
                     ));
                 }
@@ -445,8 +485,8 @@ impl Display for Hint {
             Self::Label { label } => {
                 write!(f, "label: {label}")
             }
-            Self::DebugAssert(bool_expr, location) => {
-                write!(f, "debug_assert {bool_expr} at {location:?}")
+            Self::DebugAssert { expr, .. } => {
+                write!(f, "debug_assert({expr})")
             }
             Self::DerefHint {
                 offset_src,
@@ -474,6 +514,19 @@ impl Display for Hint {
                 write!(f, "m[m[fp + {ptr_offset}] ..] = hint_witness(\"{name}\")")
             }
         }
+    }
+}
+
+impl<E> BooleanExpr<E> {
+    pub fn try_eval<T: PartialEq + PartialOrd>(&self, eval: impl Fn(&E) -> Option<T>) -> Option<bool> {
+        let left = eval(&self.left)?;
+        let right = eval(&self.right)?;
+        Some(match self.kind {
+            Boolean::Equal => left == right,
+            Boolean::Different => left != right,
+            Boolean::LessThan => left < right,
+            Boolean::LessOrEqual => left <= right,
+        })
     }
 }
 

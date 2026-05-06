@@ -47,7 +47,7 @@ def wots_encode_and_complete(message, layer_index, randomness, chain_tips, local
     # 6 FEs × 6 chunks = 36 total; first 32 are the WOTS encoding indices
     encoding = Array(36)
     remaining = Array(6)
-    hint_decompose_bits_xmss(encoding, remaining, encoding_fe, 6, 4)
+    hint_decompose_bits_xmss_residual(encoding, remaining, encoding_fe, 6, 4)
 
     # Verify decomposition: each chunk in [0, 16), remainder < 127,
     # and reconstructed value matches original FE

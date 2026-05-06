@@ -49,28 +49,49 @@ def powers(alpha, n):
 def powers_const(alpha, n: Const):
     # alpha: EF
     # n: F
+    debug_assert(n != 0)
 
     res = Array(n * DIM)
     set_to_one(res)
-    for i in unroll(0, n - 1):
-        mul_extension(res + i * DIM, alpha, res + (i + 1) * DIM)
+    if n == 1:
+        return res
+    copy_5(alpha, res + DIM)
+    for i in unroll(1, n - 1):
+        mul_extension(res + i * DIM, res + DIM, res + (i + 1) * DIM)
     return res
 
 
-def poly_eq_extension_dynamic(point, n):
+def compute_eq_mle_extension_dynamic(point, n):
     debug_assert(n < 9)
-    res = match_range(n, range(0, 1), lambda _: ONE_EF_PTR, range(1, 9), lambda i: poly_eq_extension(point, i))
+    res = match_range(n, range(0, 1), lambda _: ONE_EF_PTR, range(1, 9), lambda i: compute_eq_mle_extension(point, i))
     return res
 
 
-def poly_eq_extension(point, n: Const):
+def product_first_n(values, n):
+    # values: pointer to n EFs
+    # Returns ∏_{i=0}^{n-1} values[i]
+    debug_assert(n < 33)
+    res = match_range(n, range(0, 1), lambda _: ONE_EF_PTR, range(1, 33), lambda i: product_first_n_const(values, i))
+    return res
+
+@inline
+def product_first_n_const(values, n):
+    debug_assert(n != 0)
+    debug_assert(n <= NUM_REPEATED_ONES)
+    res = Array(DIM)
+    poly_eq_be(REPEATED_ONES_PTR, values, res, n)
+    return res
+
+
+def compute_eq_mle_extension(point, n: Const):
     # Example: for n = 2: eq(x, y) = [(1 - x)(1 - y), (1 - x)y, x(1 - y), xy]
 
     res = Array((2 ** (n + 1) - 1) * DIM)
     set_to_one(res)
 
     for s in unroll(0, n):
-        p = point + (n - 1 - s) * DIM
+        p = Array(DIM)
+        copy_5(point + (n - 1 - s) * DIM, p)
         for i in unroll(0, 2**s):
             mul_extension(p, res + (2**s - 1 + i) * DIM, res + (2 ** (s + 1) - 1 + 2**s + i) * DIM)
             sub_extension(
@@ -81,29 +102,32 @@ def poly_eq_extension(point, n: Const):
     return res + (2**n - 1) * DIM
 
 
-def eq_mle_extension(a, b, n):
+@inline
+def poly_eq_extension_dynamic_to(a, b, dst, n):
     debug_assert(n < 33)
     debug_assert(0 < n)
+    match_range(n, range(1, 33), lambda i: poly_eq_ee(a, b, dst, i))
+    return
+
+
+def poly_eq_extension_dynamic_ret(a, b, n):
     res = Array(DIM)
-    match_range(n, range(1, 33), lambda i: poly_eq_ee(a, b, res, i))
+    poly_eq_extension_dynamic_to(a, b, res, n)
     return res
 
 
 @inline
-def eq_mle_base_extension(a, b, n):
+def poly_eq_base_extension_to(a, b, dst, n):
     debug_assert(n < 33)
     debug_assert(0 < n)
-    res = Array(DIM)
-    match_range(n, range(1, 33), lambda i: poly_eq_be(a, b, res, i))
-    return res
+    match_range(n, range(1, 33), lambda i: poly_eq_be(a, b, dst, i))
+    return
 
 
-def eq_mle_extension_base_const(a, b, n: Const):
-    # a: base (n elements, stride 1)
-    # b: extension (n elements, stride DIM)
-    # poly_eq_be with length n computes prod_i poly_eq(a[i], b[i]) via multiplicative accumulation
+@inline
+def poly_eq_base_extension(a, b, n):
     res = Array(DIM)
-    poly_eq_be(a, b, res, n)
+    poly_eq_base_extension_to(a, b, res, n)
     return res
 
 
@@ -120,10 +144,9 @@ def expand_from_univariate_base_const(alpha, n: Const):
     # alpha: F
 
     res = Array(n)
-    current: Mut = alpha
-    for i in unroll(0, n):
-        res[i] = current
-        current *= current
+    res[0] = alpha
+    for i in unroll(1, n):
+        res[i] = res[i - 1] * res[i - 1]
     return res
 
 
@@ -153,34 +176,25 @@ def eval_multilinear_coeffs_rev(coeffs, point, n: Const):
     basis = Array(2**n * DIM)
     set_to_one(basis)
     for k in unroll(0, n):
+        p = Array(DIM)
+        copy_5(point + k * DIM, p)
         for j in unroll(0, 2**k):
-            mul_extension(basis + j * DIM, point + k * DIM, basis + (j + 2**k) * DIM)
+            mul_extension(basis + j * DIM, p, basis + (j + 2**k) * DIM)
     result = Array(DIM)
     dot_product_ee(coeffs, basis, result, 2**n)
     return result
 
 
+@inline
 def dot_product_be_dynamic(a, b, res, n):
     debug_assert(n < 400)
     match_range(n, range(1, 400), lambda i: dot_product_be(a, b, res, i))
     return
 
-
-def dot_product_be_const(a, b, res, n: Const):
-    dot_product_be(a, b, res, n)
-    return
-
-
 def dot_product_ee_dynamic(a, b, res, n):
     debug_assert(n < 400)
     match_range(n, range(1, 400), lambda i: dot_product_ee(a, b, res, i))
     return
-
-
-def dot_product_ee_const(a, b, res, n: Const):
-    dot_product_ee(a, b, res, n)
-    return
-
 
 def mle_of_01234567_etc(point, n):
     if n == 0:
@@ -286,8 +300,13 @@ def mul_base_extension_ret(a, b):
 @inline
 def div_extension_ret(n, d):
     quotient = Array(DIM)
-    dot_product_ee(d, quotient, n)
+    div_extension(n, d, quotient)
     return quotient
+
+@inline
+def div_extension(n, d, res):
+    dot_product_ee(d, res, n)
+    return
 
 
 @inline
@@ -341,6 +360,18 @@ def set_to_5_zeros(a):
     dot_product_ee(a, ONE_EF_PTR, zero_ptr)
     return
 
+@inline
+def set_to_6_zeros(a):
+    zero_ptr = ZERO_VEC_PTR
+    dot_product_ee(a, ONE_EF_PTR, zero_ptr)
+    a[5] = 0
+    return
+
+@inline
+def copy_6(a, b):
+    dot_product_ee(a, ONE_EF_PTR, b)
+    a[5] = b[5]
+    return
 
 @inline
 def set_to_7_zeros(a):
@@ -360,13 +391,6 @@ def set_to_8_zeros(a):
 
 
 @inline
-def copy_6(a, b):
-    dot_product_ee(a, ONE_EF_PTR, b)
-    b[DIM] = a[DIM]
-    return
-
-
-@inline
 def copy_7(a, b):
     dot_product_ee(a, ONE_EF_PTR, b)
     dot_product_ee(a + (7 - DIM), ONE_EF_PTR, b + (7 - DIM))
@@ -381,17 +405,20 @@ def copy_8(a, b):
 
 
 @inline
-def copy_9(a, b):
-    dot_product_ee(a, ONE_EF_PTR, b)
-    dot_product_ee(a + (9 - DIM), ONE_EF_PTR, b + (9 - DIM))
-    return
-
-@inline
 def copy_16(a, b):
     dot_product_ee(a, ONE_EF_PTR, b)
     dot_product_ee(a + 5, ONE_EF_PTR, b + 5)
     dot_product_ee(a + 10, ONE_EF_PTR, b + 10)
     a[15] = b[15]
+    return
+
+@inline
+def copy_32(a, b):
+    chunks = div_floor(32, DIM)
+    for i in unroll(0, chunks):
+        copy_5(a + i * DIM, b + i * DIM)
+    if DIM * chunks != 32:
+        copy_5(a + (32 - DIM), b + (32 - DIM))
     return
 
 
@@ -475,41 +502,119 @@ def checked_decompose_bits(a):
 
 
 @inline
-def checked_decompose_bits_and_compute_root_pow_const(a, domain_size):
-    # Hint 6 nibbles (4 bits each) + 1 top-7-bit value = 7 hints
+def whir_4_merkle_step_and_pow(v, state_in, path_chunk, state_out, power_shift):
+    whir_do_4_merkle_levels(v, state_in, path_chunk, state_out)
+    return ROOT ** (power_shift * v)
+
+
+@inline
+def whir_3_merkle_step_and_pow(v, state_in, path_chunk, state_out, power_shift):
+    whir_do_3_merkle_levels(v, state_in, path_chunk, state_out)
+    return ROOT ** (power_shift * (v % 8))
+
+
+@inline
+def whir_2_merkle_step_and_pow(v, state_in, path_chunk, state_out, power_shift):
+    whir_do_2_merkle_levels(v, state_in, path_chunk, state_out)
+    return ROOT ** (power_shift * (v % 4))
+
+
+@inline
+def whir_1_merkle_step_and_pow(v, state_in, path_chunk, state_out, power_shift):
+    whir_do_1_merkle_level(v, state_in, path_chunk, state_out)
+    return ROOT ** (power_shift * (v % 2))
+
+
+@inline
+def decompose_and_verify_merkle_query(a, domain_size, prev_root, num_chunks):
     nibbles = Array(6)
-    top7: Imu
-    hint_decompose_bits_merkle_whir(nibbles, top7, a, 4)
+    hint_decompose_bits_merkle_whir(nibbles, a, 4)
 
     for i in unroll(0, 6):
         assert nibbles[i] < 16
-
-    assert top7 < 2**7
 
     partial_sum: Mut = nibbles[0]
     for i in unroll(1, 6):
         partial_sum += nibbles[i] * 16**i
 
+    # p = 2^31 - 2^24 + 1, so 2^24 * 127 = p - 1 ≡ -1 (mod p), hence inv(2^24) = -127.
+    # Deduce top7 from the identity partial_sum + top7 * 2^24 == a:
+    # top7 = (a - partial_sum) * inv(2^24) = (partial_sum - a) * 127
+    top7 = (partial_sum - a) * 127
+    assert top7 < 2**7
     if top7 == 2**7 - 1:
         assert partial_sum == 0
 
-    assert partial_sum + top7 * 2**24 == a
+    leaf_data = Array(num_chunks * DIGEST_LEN)
+    hint_witness("merkle_leaf", leaf_data)
+    leaf_hash = slice_hash_rtl(leaf_data, num_chunks)
 
-    # Compute domain_generator^index
+    merkle_path = Array(domain_size * DIGEST_LEN)
+    hint_witness("merkle_path", merkle_path)
+
+    n_nibbles = div_ceil(domain_size, 4)
+    states = Array((n_nibbles - 1) * DIGEST_LEN)
+
     prod: Mut = 1
-    for k in unroll(0, (domain_size - domain_size % 4) / 4):
-        nib_pow = match_range(nibbles[k], range(0, 16), lambda v: ROOT ** (2 ** (TWO_ADICITY - domain_size + 4 * k) * v))
+
+    # First nibble: leaf_hash -> states[0]
+    nib_pow = match_range(
+        nibbles[0],
+        range(0, 16),
+        lambda v: whir_4_merkle_step_and_pow(v, leaf_hash, merkle_path, states, 2 ** (TWO_ADICITY - domain_size)),
+    )
+    prod *= nib_pow
+
+    # Middle nibbles: states[k-1] -> states[k]
+    for k in unroll(1, n_nibbles - 1):
+        nib_pow = match_range(
+            nibbles[k],
+            range(0, 16),
+            lambda v: whir_4_merkle_step_and_pow(
+                v,
+                states + (k - 1) * DIGEST_LEN,
+                merkle_path + 4 * k * DIGEST_LEN,
+                states + k * DIGEST_LEN,
+                2 ** (TWO_ADICITY - domain_size + 4 * k),
+            ),
+        )
         prod *= nib_pow
 
-    if domain_size % 4 != 0:
-        edge_pow = match_range(
-            nibbles[(domain_size - domain_size % 4) / 4],
+    # Last nibble: states[-1] -> prev_root
+    last_k = n_nibbles - 1
+    last_state_in = states + (last_k - 1) * DIGEST_LEN
+    last_path = merkle_path + 4 * last_k * DIGEST_LEN
+    last_power_shift = 2 ** (TWO_ADICITY - domain_size + 4 * last_k)
+    if domain_size % 4 == 0:
+        nib_pow = match_range(
+            nibbles[last_k],
             range(0, 16),
-            lambda v: ROOT ** (2 ** (TWO_ADICITY - domain_size + 4 * ((domain_size - domain_size % 4) / 4)) * (v % 2 ** (domain_size % 4))),
+            lambda v: whir_4_merkle_step_and_pow(v, last_state_in, last_path, prev_root, last_power_shift),
         )
-        prod *= edge_pow
+        prod *= nib_pow
+    elif domain_size % 4 == 1:
+        nib_pow = match_range(
+            nibbles[last_k],
+            range(0, 16),
+            lambda v: whir_1_merkle_step_and_pow(v, last_state_in, last_path, prev_root, last_power_shift),
+        )
+        prod *= nib_pow
+    elif domain_size % 4 == 2:
+        nib_pow = match_range(
+            nibbles[last_k],
+            range(0, 16),
+            lambda v: whir_2_merkle_step_and_pow(v, last_state_in, last_path, prev_root, last_power_shift),
+        )
+        prod *= nib_pow
+    elif domain_size % 4 == 3:
+        nib_pow = match_range(
+            nibbles[last_k],
+            range(0, 16),
+            lambda v: whir_3_merkle_step_and_pow(v, last_state_in, last_path, prev_root, last_power_shift),
+        )
+        prod *= nib_pow
 
-    return nibbles, prod
+    return leaf_data, prod
 
 
 def checked_decompose_bits_small_value_const(to_decompose, n_bits: Const):
@@ -549,7 +654,7 @@ def dot_product_ee_ret(a, b, n):
 def sum_continuous_ef(slice_ef, len):
     debug_assert(len <= NUM_REPEATED_ONES)
     res = Array(DIM)
-    dot_product_be_dynamic(REPEATED_ONES_PTR, slice_ef, res, len)
+    dot_product_be(REPEATED_ONES_PTR, slice_ef, res, len)
     return res
 
 
@@ -583,6 +688,18 @@ def mle_of_zeros_then_ones(point, n_zeros, n_vars):
     return res
 
 
+def mle_of_zeros_then_ones_pow2(point, log_n_zeros: Const, n_vars):
+    debug_assert(log_n_zeros <= n_vars)
+    if log_n_zeros == n_vars:
+        return ZERO_VEC_PTR
+    n_factors = n_vars - log_n_zeros
+    prod: Mut = one_minus_self_extension_ret(point)
+    for i in range(1, n_factors):
+        new_prod = mul_extension_ret(prod, one_minus_self_extension_ret(point + i * DIM))
+        prod = new_prod
+    return sub_base_extension_ret(1, prod)
+
+
 @inline
 def embed_in_ef(f):
     res = Array(DIM)
@@ -591,15 +708,20 @@ def embed_in_ef(f):
         res[i] = 0
     return res
 
-
 def next_mle(x, y, n):
+    debug_assert(n < 32)
+    debug_assert(n != 0)
+    res = match_range(n, range(1, 32), lambda i: next_mle_const(x, y, i))
+    return res
+
+def next_mle_const(x, y, n: Const):
     # x and y are pointers to n elements of extension field
 
     # Build eq_prefix[0..n+1] where eq_prefix[i] = prod_{j<i} eq(x[j], y[j])
     # and eq(a,b) = a*b + (1-a)*(1-b)
     eq_prefix = Array((n + 1) * DIM)
     set_to_one(eq_prefix)
-    for i in range(0, n):
+    for i in unroll(0, n):
         xi = x + i * DIM
         yi = y + i * DIM
         eq_i = Array(DIM)
@@ -609,7 +731,7 @@ def next_mle(x, y, n):
     # Build low_suffix[0..n+1] where low_suffix[i] = prod_{j>=i} (x[j] * (1-y[j]))
     low_suffix = Array((n + 1) * DIM)
     set_to_one(low_suffix + n * DIM)
-    for i in range(0, n):
+    for i in unroll(0, n):
         idx = n - 1 - i
         xi = x + idx * DIM
         yi = y + idx * DIM
@@ -619,7 +741,7 @@ def next_mle(x, y, n):
 
     # Compute sum = Σ_{arr=0..n} (eq_prefix[arr] * (1-x[arr]) * y[arr] * low_suffix[arr+1])
     sum: Mut = ZERO_VEC_PTR
-    for arr in range(0, n):
+    for arr in unroll(0, n):
         x_arr = x + arr * DIM
         y_arr = y + arr * DIM
         one_minus_x = one_minus_self_extension_ret(x_arr)
@@ -629,12 +751,7 @@ def next_mle(x, y, n):
         sum = add_extension_ret(sum, term)
 
     # Compute prod = product of all x[i] * product of all y[i]
-    prod: Mut = Array(DIM)
-    set_to_one(prod)
-    for i in range(0, n):
-        prod = mul_extension_ret(prod, x + i * DIM)
-    for i in range(0, n):
-        prod = mul_extension_ret(prod, y + i * DIM)
+    prod = mul_extension_ret(product_first_n_const(x, n), product_first_n_const(y, n))
 
     result = add_extension_ret(sum, prod)
     return result

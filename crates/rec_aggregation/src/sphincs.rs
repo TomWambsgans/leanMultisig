@@ -11,7 +11,7 @@ use sphincs::{
     fors_sig_to_flat,
 };
 use std::collections::HashMap;
-use utils::{poseidon_compress_slice, poseidon16_compress_pair};
+use utils::{poseidon_compress_slice, poseidon_compress_slice_padded, poseidon16_compress_pair};
 
 use crate::PREAMBLE_MEMORY_LEN;
 
@@ -52,8 +52,8 @@ pub struct AggregatedSPHINCS {
 ///
 /// Mirrors the Python commitment scheme in main_sphincs.py:
 ///   seg_nsigs    = poseidon(ZERO_VEC, [n_sigs, 0, ..., 0])
-///   seg_pubkeys  = slice_hash_with_iv(pubkeys_flat)
-///   seg_messages = slice_hash_with_iv(messages_flat)
+///   seg_pubkeys  = slice_hash_with_iv(pubkeys_flat)            // DIGEST_LEN-aligned
+///   seg_messages = slice_hash_with_iv_padded(messages_flat)    // 9 FEs/msg, last chunk zero-padded
 ///   commitment   = poseidon(poseidon(seg_nsigs, seg_pubkeys), seg_messages)
 pub fn sphincs_public_input(pubkeys: &[[F; DIGEST_LEN]], messages: &[[F; MESSAGE_LEN_FE]]) -> [F; DIGEST_LEN] {
     let n = pubkeys.len();
@@ -67,7 +67,7 @@ pub fn sphincs_public_input(pubkeys: &[[F; DIGEST_LEN]], messages: &[[F; MESSAGE
     let seg_pubkeys = poseidon_compress_slice(&pubkeys_flat, true);
 
     let messages_flat: Vec<F> = messages.iter().flatten().copied().collect();
-    let seg_messages = poseidon_compress_slice(&messages_flat, true);
+    let seg_messages = poseidon_compress_slice_padded(&messages_flat);
 
     let h01 = poseidon16_compress_pair(&seg_nsigs, &seg_pubkeys);
     poseidon16_compress_pair(&h01, &seg_messages)
@@ -145,11 +145,12 @@ pub fn sphincs_aggregate(signers: &[SphincsSignerInput], log_inv_rate: usize) ->
         &witness,
         &whir_config,
         false,
-    );
+    )
+    .expect("SPHINCS+ aggregation proof generation failed");
 
     AggregatedSPHINCS {
         proof: execution_proof.proof,
-        metadata: Some(execution_proof.metadata),
+        metadata: execution_proof.metadata,
     }
 }
 
